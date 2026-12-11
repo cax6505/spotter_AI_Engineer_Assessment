@@ -26,11 +26,11 @@ python score.py --predictions validation_predictions.csv --december-predictions 
 python make_report.py
 ```
 
-The run prints September and October forward-validation metrics, writes `validation_metrics.csv`, fills `validation_predictions.csv` with exactly `load_id,predicted_rate`, and fills the December scenario file. The provided scorer checks both files and writes `scorer_results/candidate_december.png`. `make_report.py` embeds the fold metrics and this chart in `model_report.pdf`.
+The run prints August, September, and October forward-validation metrics, writes `validation_metrics.csv`, fills `validation_predictions.csv` with exactly `load_id,predicted_rate`, and fills the December scenario file. The provided scorer checks both files and writes `scorer_results/candidate_december.png`. `make_report.py` embeds the fold metrics and this chart in `model_report.pdf`.
 
 ## Validation and modeling notes
 
-The split is chronological. The September fold trains on January–August; the October fold trains on January–September. This mirrors prediction of future months and prevents later-month information from leaking into model training. Histogram Gradient Boosting and Random Forest are compared against a training-median baseline by mean absolute error across both folds, with the lower-MAE learned model refit on all labeled rows.
+The split is chronological. The August fold trains on January–July, the September fold on January–August, and the October fold on January–September. This mirrors prediction of future months and prevents later-month information from leaking into model training. Absolute-error and squared-error Histogram Gradient Boosting, plus Random Forest, are compared against a training-median baseline by mean absolute error across all three folds. The lowest-MAE learned model is refit on all labeled rows.
 
 Feature engineering includes route endpoints, coordinates, equipment, distance, weight, market signals, calendar trend and seasonality, geodesic distance, road-to-geodesic ratio, and weight per mile. Numeric missing values use median imputation. Categorical missing values use most-frequent imputation and one-hot encoding with unseen-category handling. `load_id` is excluded.
 

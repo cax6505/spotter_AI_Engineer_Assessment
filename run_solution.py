@@ -61,8 +61,12 @@ def make_features(
 
 def make_model(kind: str, seed: int = 42):
     estimator = {
-        "hist_gradient_boosting": HistGradientBoostingRegressor(
-            max_iter=120, max_leaf_nodes=25, l2_regularization=5.0,
+        "hist_gradient_boosting_absolute": HistGradientBoostingRegressor(
+            loss="absolute_error", max_iter=120, max_leaf_nodes=15, l2_regularization=5.0,
+            learning_rate=0.08, random_state=seed,
+        ),
+        "hist_gradient_boosting_squared": HistGradientBoostingRegressor(
+            loss="squared_error", max_iter=120, max_leaf_nodes=15, l2_regularization=5.0,
             learning_rate=0.08, random_state=seed,
         ),
         "random_forest": RandomForestRegressor(
@@ -100,13 +104,18 @@ def metrics(actual: pd.Series, predicted: np.ndarray) -> dict[str, float]:
 
 
 def temporal_validation(train: pd.DataFrame) -> pd.DataFrame:
-    """Compare model families on sequential September and October holdouts."""
+    """Compare models on sequential August, September, and October holdouts."""
     feature_frame = make_features(train)
     rows = []
-    for month in (9, 10):
+    candidates = (
+        "hist_gradient_boosting_absolute",
+        "hist_gradient_boosting_squared",
+        "random_forest",
+    )
+    for month in (8, 9, 10):
         fit_mask = train["date"].dt.month < month
         test_mask = train["date"].dt.month == month
-        for kind in ("hist_gradient_boosting", "random_forest"):
+        for kind in candidates:
             model = build_pipeline(feature_frame.loc[fit_mask], kind)
             model.fit(feature_frame.loc[fit_mask], train.loc[fit_mask, "posted_rate"])
             pred = model.predict(feature_frame.loc[test_mask])
@@ -139,15 +148,16 @@ def main() -> None:
         coords = train[[city_col, lat_col, lon_col]].dropna().groupby(city_col)[[lat_col, lon_col]].median()
         city_coordinates.update({city: (row[lat_col], row[lon_col]) for city, row in coords.iterrows()})
 
-    print("Temporal holdout metrics (September and October):")
+    print("Temporal holdout metrics (August, September, and October):")
     report = temporal_validation(train)
     print(report.to_string(index=False, float_format=lambda value: f"{value:.2f}"))
     summary = report[report["model"] != "training_median_baseline"].groupby("model")["mae"].mean()
     selected = str(summary.idxmin())
     print(f"Selected model by mean holdout MAE: {selected}")
 
-    final_model = build_pipeline(make_features(train), selected)
-    final_model.fit(make_features(train), train["posted_rate"])
+    final_features = make_features(train)
+    final_model = build_pipeline(final_features, selected)
+    final_model.fit(final_features, train["posted_rate"])
     validation_pred = final_model.predict(make_features(validation))
     if len(template) != len(validation) or not template["load_id"].equals(validation["load_id"]):
         raise ValueError("Prediction template IDs/order do not match validation.csv")
