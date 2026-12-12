@@ -95,37 +95,103 @@ def build_pipeline(features: pd.DataFrame, kind: str) -> Pipeline:
 
 def metrics(actual: pd.Series, predicted: np.ndarray) -> dict[str, float]:
     error = predicted - actual.to_numpy()
+    absolute_error = np.abs(error)
     return {
         "mae": float(mean_absolute_error(actual, predicted)),
         "rmse": float(mean_squared_error(actual, predicted) ** 0.5),
+        "p90_abs_error": float(np.quantile(absolute_error, 0.90)),
         "mape_pct": float(np.mean(np.abs(error / actual.to_numpy())) * 100),
         "bias": float(np.mean(error)),
     }
 
 
-def temporal_validation(train: pd.DataFrame) -> pd.DataFrame:
-    """Compare models on sequential August, September, and October holdouts."""
+def temporal_validation(train: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compare fixed models on sequential May–October holdouts."""
     feature_frame = make_features(train)
     rows = []
+    predictions = []
     candidates = (
         "hist_gradient_boosting_absolute",
         "hist_gradient_boosting_squared",
         "random_forest",
     )
-    for month in (8, 9, 10):
+    for month in range(5, 11):
         fit_mask = train["date"].dt.month < month
         test_mask = train["date"].dt.month == month
+        training_lanes = set(zip(train.loc[fit_mask, "pickup"], train.loc[fit_mask, "delivery"]))
         for kind in candidates:
             model = build_pipeline(feature_frame.loc[fit_mask], kind)
             model.fit(feature_frame.loc[fit_mask], train.loc[fit_mask, "posted_rate"])
             pred = model.predict(feature_frame.loc[test_mask])
             rows.append({"month": month, "model": kind, **metrics(train.loc[test_mask, "posted_rate"], pred)})
+            predictions.append(pd.DataFrame({
+                "month": month,
+                "model": kind,
+                "load_id": train.loc[test_mask, "load_id"].to_numpy(),
+                "date": train.loc[test_mask, "date"].to_numpy(),
+                "actual": train.loc[test_mask, "posted_rate"].to_numpy(),
+                "predicted": pred,
+                "pickup": train.loc[test_mask, "pickup"].to_numpy(),
+                "delivery": train.loc[test_mask, "delivery"].to_numpy(),
+                "equipment": train.loc[test_mask, "equipment"].to_numpy(),
+                "distance": train.loc[test_mask, "distance"].to_numpy(),
+                "lane_seen_in_training": [
+                    (pickup, delivery) in training_lanes
+                    for pickup, delivery in zip(
+                        train.loc[test_mask, "pickup"], train.loc[test_mask, "delivery"]
+                    )
+                ],
+            }))
         baseline = np.full(test_mask.sum(), train.loc[fit_mask, "posted_rate"].median())
         rows.append({
             "month": month,
             "model": "training_median_baseline",
             **metrics(train.loc[test_mask, "posted_rate"], baseline),
         })
+        predictions.append(pd.DataFrame({
+            "month": month,
+            "model": "training_median_baseline",
+            "load_id": train.loc[test_mask, "load_id"].to_numpy(),
+            "date": train.loc[test_mask, "date"].to_numpy(),
+            "actual": train.loc[test_mask, "posted_rate"].to_numpy(),
+            "predicted": baseline,
+            "pickup": train.loc[test_mask, "pickup"].to_numpy(),
+            "delivery": train.loc[test_mask, "delivery"].to_numpy(),
+            "equipment": train.loc[test_mask, "equipment"].to_numpy(),
+            "distance": train.loc[test_mask, "distance"].to_numpy(),
+            "lane_seen_in_training": [
+                (pickup, delivery) in training_lanes
+                for pickup, delivery in zip(
+                    train.loc[test_mask, "pickup"], train.loc[test_mask, "delivery"]
+                )
+            ],
+        }))
+    return pd.DataFrame(rows), pd.concat(predictions, ignore_index=True)
+
+
+def error_slices(holdout: pd.DataFrame, model_name: str) -> pd.DataFrame:
+    """Summarize selected-model errors by useful business-facing segments."""
+    selected = holdout[holdout["model"] == model_name].copy()
+    selected["absolute_error"] = np.abs(selected["predicted"] - selected["actual"])
+    selected["distance_band"] = pd.cut(
+        selected["distance"],
+        bins=[0, 250, 500, 1000, 1500, 2500, np.inf],
+        labels=["0–250", "251–500", "501–1,000", "1,001–1,500", "1,501–2,500", ">2,500"],
+        include_lowest=True,
+    )
+    rows = []
+    for column in ("distance_band", "equipment", "lane_seen_in_training"):
+        for segment, group in selected.groupby(column, observed=True):
+            error = group["predicted"].to_numpy() - group["actual"].to_numpy()
+            rows.append({
+                "segment_type": column,
+                "segment": str(segment),
+                "rows": len(group),
+                "mae": float(np.mean(np.abs(error))),
+                "rmse": float(np.mean(error ** 2) ** 0.5),
+                "p90_abs_error": float(np.quantile(np.abs(error), 0.90)),
+                "bias": float(np.mean(error)),
+            })
     return pd.DataFrame(rows)
 
 
@@ -148,12 +214,19 @@ def main() -> None:
         coords = train[[city_col, lat_col, lon_col]].dropna().groupby(city_col)[[lat_col, lon_col]].median()
         city_coordinates.update({city: (row[lat_col], row[lon_col]) for city, row in coords.iterrows()})
 
-    print("Temporal holdout metrics (August, September, and October):")
-    report = temporal_validation(train)
+    print("Temporal holdout metrics (May through October):")
+    report, holdout_predictions = temporal_validation(train)
     print(report.to_string(index=False, float_format=lambda value: f"{value:.2f}"))
-    summary = report[report["model"] != "training_median_baseline"].groupby("model")["mae"].mean()
+    pooled = holdout_predictions.assign(
+        absolute_error=lambda frame: np.abs(frame["actual"] - frame["predicted"])
+    ).groupby("model")["absolute_error"].mean()
+    summary = pooled.drop(index="training_median_baseline")
     selected = str(summary.idxmin())
-    print(f"Selected model by mean holdout MAE: {selected}")
+    print(f"Selected model by pooled holdout MAE: {selected}")
+    holdout_predictions[holdout_predictions["model"] == selected].to_csv(
+        output / "holdout_predictions.csv", index=False
+    )
+    error_slices(holdout_predictions, selected).to_csv(output / "validation_error_slices.csv", index=False)
 
     final_features = make_features(train)
     final_model = build_pipeline(final_features, selected)
@@ -172,6 +245,7 @@ def main() -> None:
     december["predicted_rate"] = december_pred
     december.to_csv(data / "december_chart_inputs.csv", index=False, date_format="%Y-%m-%d")
     report.to_csv(output / "validation_metrics.csv", index=False)
+    print(f"Pooled holdout MAE: ${summary[selected]:,.2f}")
     print(f"Wrote {len(template):,} validation predictions and {len(december)} December predictions.")
 
 
